@@ -85,7 +85,7 @@ int main(int argc, char **argv)
     int lfd = tcp_listen(port);
     if(lfd < 0) {
         log_msg("listen on port %d failed: %s", port, strerror(errno));
-        close(lfd);
+        close(sfd);
         return 1;
     }
     log_msg("listening on 0.0.0.0:%d",port);
@@ -101,7 +101,7 @@ int main(int argc, char **argv)
         FD_SET(sfd, &rfds);
 
         int maxfd = lfd > sfd ? lfd : sfd;
-        if(cfd > 0) {
+        if(cfd >= 0) {
             FD_SET(cfd, &rfds);
             if(cfd > maxfd)
                 maxfd = cfd;
