@@ -1,7 +1,7 @@
 CC      ?= gcc
 CROSS   ?= aarch64-linux-gnu-gcc
 CFLAGS  ?= -Wall -Wextra -O2 -g -Iinclude
-SRCS     = src/main.c src/serial.c src/net.c src/log.c
+SRCS     = src/main.c src/serial.c src/net.c src/log.c src/modbus.c
 OBJS     = $(SRCS:.c=.o)
 
 all: gateway
