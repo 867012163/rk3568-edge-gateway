@@ -1,0 +1,70 @@
+[
+  {
+    "arguments": [
+      "/usr/bin/cc",
+      "-Wall",
+      "-Wextra",
+      "-O2",
+      "-g",
+      "-Iinclude",
+      "-c",
+      "-o",
+      "src/main.o",
+      "src/main.c"
+    ],
+    "directory": "/home/kusaki/gateway",
+    "file": "/home/kusaki/gateway/src/main.c",
+    "output": "/home/kusaki/gateway/src/main.o"
+  },
+  {
+    "arguments": [
+      "/usr/bin/cc",
+      "-Wall",
+      "-Wextra",
+      "-O2",
+      "-g",
+      "-Iinclude",
+      "-c",
+      "-o",
+      "src/serial.o",
+      "src/serial.c"
+    ],
+    "directory": "/home/kusaki/gateway",
+    "file": "/home/kusaki/gateway/src/serial.c",
+    "output": "/home/kusaki/gateway/src/serial.o"
+  },
+  {
+    "arguments": [
+      "/usr/bin/cc",
+      "-Wall",
+      "-Wextra",
+      "-O2",
+      "-g",
+      "-Iinclude",
+      "-c",
+      "-o",
+      "src/net.o",
+      "src/net.c"
+    ],
+    "directory": "/home/kusaki/gateway",
+    "file": "/home/kusaki/gateway/src/net.c",
+    "output": "/home/kusaki/gateway/src/net.o"
+  },
+  {
+    "arguments": [
+      "/usr/bin/cc",
+      "-Wall",
+      "-Wextra",
+      "-O2",
+      "-g",
+      "-Iinclude",
+      "-c",
+      "-o",
+      "src/log.o",
+      "src/log.c"
+    ],
+    "directory": "/home/kusaki/gateway",
+    "file": "/home/kusaki/gateway/src/log.c",
+    "output": "/home/kusaki/gateway/src/log.o"
+  }
+]

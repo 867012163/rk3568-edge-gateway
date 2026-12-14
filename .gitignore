@@ -1,0 +1,7 @@
+*.o
+*.d
+gateway
+gateway_arm
+build/
+*.log
+.cache/
