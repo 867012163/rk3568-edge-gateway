@@ -50,9 +50,9 @@ int modbus_parse_read(const uint8_t *buf, int len,
     /* 异常响应：功能码最高位为 1 */
     if(buf[1] == (uint8_t)(func | 0x80)) {
         /* buf[2] 是异常码：01 非法功能、02 非法地址、03 非法数据、04 从站故障 */
-        return MB_ERR_FUNC;
+        return MB_ERR_EXCEPTION;
     }
-    if(buf[1] != func) return MB_ERR_EXCEPTION;
+    if(buf[1] != func) return MB_ERR_FUNC;
 
     int byte_count = buf[2];
     if(byte_count % 2 != 0) return MB_ERR_LEN;

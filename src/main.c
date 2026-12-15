@@ -12,6 +12,7 @@
 #include "log.h"
 #include "net.h"
 #include "serial.h"
+#include "modbus_master.h"
 
 #define BUF_SIZE 4096
 static volatile sig_atomic_t g_stop = 0;
