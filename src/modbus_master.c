@@ -64,7 +64,7 @@ int modbus_master_read(int fd, uint8_t addr, uint8_t func,
     if(req_len <= 0) return MB_ERR_LEN;
     
     for(int attempt = 0; attempt < MB_RETRY; attempt++){
-        if(write_all(fd,req,(size_t)req_len))
+        if(write_all(fd,(const char *)req,(size_t)req_len))
             return -1;
 
         uint8_t resp[300];

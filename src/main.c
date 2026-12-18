@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/epoll.h>
+#include <fcntl.h>
 
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -23,6 +24,9 @@
 
 struct client {
     int fd;
+    char outbuf[4096];
+    size_t out_len;   // 已装入缓冲的总长度（写位置）
+    size_t out_off;   // 已经发出去的长度（读位置）
 };
 
 static struct client g_clients[MAX_CLIENTS];
@@ -65,22 +69,6 @@ static void usage(const char *prog)
     fprintf(stderr, "  -p  tcp listen port (default 8888)\n");
 }
 
-static int write_all(int fd, const char *buf, size_t len)
-{
-    size_t off = 0;
-
-    while(off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
-        if(n < 0) {
-            if(errno == EINTR) //系统调用被信号打断了
-                continue;
-            return -1;
-        }
-        off += (size_t)n;
-    }
-    return 0;
-}
-
 static int format_snapshot(char *buf, size_t size)
 {
     size_t off = 0;
@@ -109,6 +97,65 @@ static void client_remove(int epfd, int *slot)
     epoll_ctl(epfd,EPOLL_CTL_DEL, *slot,NULL);
     close(*slot);
     *slot = -1;
+}
+
+static void client_queue(int epfd, struct client *c, const char *data, size_t len)
+{
+    if(c->fd < 0) return;
+
+    if(c->out_off > 0 && c->out_len == c->out_off) {
+        c->out_off = 0;
+        c->out_len = 0;
+    }
+
+      /* 若前面有已发数据，先把剩余数据挪到开头 */
+    if (c->out_off > 0) {
+        size_t remaining = c->out_len - c->out_off;
+        if (remaining > 0)
+            memmove(c->outbuf, c->outbuf + c->out_off, remaining);
+        c->out_len = remaining;
+        c->out_off = 0;
+    }
+
+    if (c->out_len + len > sizeof(c->outbuf)) {
+        log_msg("client buf full, drop");
+        return;
+    }
+
+    memcpy(c->outbuf + c->out_len,data,len);
+    c->out_len += len;
+
+    struct epoll_event ev;
+    memset(&ev,0,sizeof(ev));
+    ev.events = EPOLLIN | EPOLLOUT;
+    ev.data.fd = c->fd;
+    epoll_ctl(epfd, EPOLL_CTL_MOD, c->fd,&ev);
+}
+
+static void client_flush(int epfd, struct client *c)
+{
+    while(c->out_off < c->out_len) {
+        ssize_t n = write(c->fd, c->outbuf + c->out_off,c->out_len - c->out_off);
+        if(n > 0) {
+            c->out_off += (size_t)n;
+        } else if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return;
+        } else if(n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            client_remove(epfd, &c->fd);
+            return;
+        }
+    }
+
+    c->out_off = 0;
+    c->out_len = 0;
+
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.fd = c->fd;
+    epoll_ctl(epfd, EPOLL_CTL_MOD, c->fd, &ev);
 }
 
 static void *poll_thread(void *arg)
@@ -243,6 +290,8 @@ int main(int argc, char **argv)
                     continue;
                 }
 
+                int flags = fcntl(c, F_GETFL, 0);
+                fcntl(c, F_SETFL, flags | O_NONBLOCK);
                /* 找空闲槽位 */
                 int slot = -1;
                 for(int i = 0; i < MAX_CLIENTS; i++) {
@@ -274,32 +323,38 @@ int main(int argc, char **argv)
 
                 log_msg("client connected: %s:%d",inet_ntoa(peer.sin_addr),ntohs(peer.sin_port));
             } else {
-                char buf[256];
-                ssize_t r = read(fd,buf,sizeof(buf));
-
-                if(r > 0) {
-                    /* 客户端发来的数据，网关不需要处理，直接丢弃 */
-                } else if(r == 0) {
-                    log_msg("client disconnected");
-                    for(int i = 0; i < MAX_CLIENTS; i++) {
-                        if(g_clients[i].fd == fd) {
-                            client_remove(epfd, &g_clients[i].fd);
-                            break;
-                        }
-                    }
-                } else {
-                    if(errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-                        continue;
-
-                    log_msg("client read failed: %s", strerror(errno));
-                    for(int i = 0; i < MAX_CLIENTS; i++) {
-                        if(g_clients[i].fd == fd) {
-                            client_remove(epfd, &g_clients[i].fd);
-                            break;
-                        }
+                int idx = -1;
+                for (int j = 0; j < MAX_CLIENTS; j++) {
+                    if (g_clients[j].fd == fd) {
+                        idx = j;
+                        break;
                     }
                 }
+                if (idx < 0)
+                    continue;
 
+                /* 可写事件：把发送缓冲里的数据发出去 */
+                if (events[i].events & EPOLLOUT) {
+                    client_flush(epfd, &g_clients[idx]);
+                    if (g_clients[idx].fd < 0)
+                        continue;   /* flush 出错，已经关掉了 */
+                }
+
+                if (!(events[i].events & EPOLLIN))
+                    continue;
+
+                char buf[256];
+                ssize_t r = read(fd, buf, sizeof(buf));
+
+                if (r > 0) {
+                    /* 丢弃客户端发来的数据 */
+                } else if (r == 0) {
+                    log_msg("client disconnected");
+                    client_remove(epfd, &g_clients[idx].fd);
+                } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    log_msg("client read failed: %s", strerror(errno));
+                    client_remove(epfd, &g_clients[idx].fd);
+                }
             }
         }
 
@@ -309,10 +364,7 @@ int main(int argc, char **argv)
             for(int i = 0; i < MAX_CLIENTS; i++) {
                 if(g_clients[i].fd < 0) continue;
 
-                if (write_all(g_clients[i].fd, out, (size_t)len) < 0) {
-                log_msg("write to client failed: %s", strerror(errno));
-                client_remove(epfd, &g_clients[i].fd);
-                }
+                client_queue(epfd, &g_clients[i], out, len);
             }
         }
         
