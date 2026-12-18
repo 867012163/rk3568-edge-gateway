@@ -7,6 +7,7 @@
 #include <sys/select.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <sys/epoll.h>
 
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -18,7 +19,13 @@
 
 #define BUF_SIZE 4096
 #define REG_MAX  16
+#define MAX_CLIENTS 16
 
+struct client {
+    int fd;
+};
+
+static struct client g_clients[MAX_CLIENTS];
 static volatile sig_atomic_t g_stop = 0;
 
 typedef struct {
@@ -93,6 +100,15 @@ static int format_snapshot(char *buf, size_t size)
     pthread_mutex_unlock(&g_data_mtx);
 
     return (int)off;
+}
+
+static void client_remove(int epfd, int *slot)
+{
+    if(*slot < 0) return;
+
+    epoll_ctl(epfd,EPOLL_CTL_DEL, *slot,NULL);
+    close(*slot);
+    *slot = -1;
 }
 
 static void *poll_thread(void *arg)
@@ -171,77 +187,145 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    int cfd = -1; /*当前客户端，-1 表示没有*/
-    char buf[BUF_SIZE];
+    for(int i = 0; i < MAX_CLIENTS; i++)
+    {
+        g_clients[i].fd = -1;
+    }
+
+    int epfd = epoll_create1(0);
+    if(epfd < 0) {
+        log_msg("epoll_create1 failed: %s",strerror(errno));
+        close(sfd);
+        close(lfd);
+        return 1;
+    }
+    struct epoll_event ev, events[MAX_CLIENTS + 1];
+    memset(&ev,0,sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.fd = lfd;
+    if(epoll_ctl(epfd, EPOLL_CTL_ADD, lfd, &ev) < 0) {
+        log_msg("epoll_ctl add lfd failed: %s",strerror(errno));
+        close(epfd);
+        close(sfd);
+        close(lfd);
+        return 1;
+    }
 
     while(!g_stop) {
-        fd_set rfds;
-
-        FD_ZERO(&rfds);
-        FD_SET(lfd, &rfds);
-
-        int maxfd = lfd;
-        if(cfd >= 0) {
-            FD_SET(cfd, &rfds);
-            if(cfd > maxfd)
-                maxfd = cfd;
-        }
-
-        struct timeval tv = {0,500000}; /* 0.5秒 */
-        int n = select(maxfd + 1, &rfds, NULL,NULL,&tv);
+        int n = epoll_wait(epfd,events,MAX_CLIENTS + 1, 500);
         if(n < 0) {
-            if(errno == EINTR)
-                continue;
-            log_msg("select failed: %s", strerror(errno));
+            if(errno == EINTR) continue;
             break;
         }
 
-        /* 1. 新连接 */
-        if(FD_ISSET(lfd, &rfds)){
-            struct sockaddr_in peer;
-            socklen_t plen = sizeof(peer);
-            int fd = accept(lfd, (struct sockaddr *)&peer,&plen);
+        for(int i = 0; i < n; i++) {
+            int fd = events[i].data.fd;
 
-            if(fd >= 0){
-                if(cfd >= 0) {
-                    log_msg("reject %s:%d: already connected",
-                            inet_ntoa(peer.sin_addr),ntohs(peer.sin_port));
-                    close(fd);
+            if (fd != lfd && (events[i].events & (EPOLLERR | EPOLLHUP))) {
+            for (int j = 0; j < MAX_CLIENTS; j++) {
+                if (g_clients[j].fd == fd) {
+                    log_msg("client hangup/error");
+                    client_remove(epfd, &g_clients[j].fd);
+                    break;
+                }
+            }
+            continue;
+            }
+
+            if(fd == lfd) {
+                struct sockaddr_in peer;
+                socklen_t plen = sizeof(peer);
+
+               int c = accept(lfd, (struct sockaddr *)&peer, &plen);
+                if(c < 0) {
+                    if(errno == EINTR) continue;
+                    log_msg("accept failed: %s", strerror(errno));
+                    continue;
+                }
+
+               /* 找空闲槽位 */
+                int slot = -1;
+                for(int i = 0; i < MAX_CLIENTS; i++) {
+                    if(g_clients[i].fd < 0) {
+                        slot = i;
+                        break;
+                    }
+                }
+
+                if(slot < 0) {
+                    log_msg("too many clients, reject");
+                    close(c);
+                    continue;
+                }
+
+                g_clients[slot].fd = c;
+
+                struct epoll_event cev;
+                memset(&cev, 0, sizeof(cev));
+                cev.events = EPOLLIN;
+                cev.data.fd = c;
+
+                if(epoll_ctl(epfd,EPOLL_CTL_ADD,c,&cev) < 0) {
+                    log_msg("epoll add client failed: %s", strerror(errno));
+                    close(c);
+                    g_clients[slot].fd = -1;
+                    continue;
+                }
+
+                log_msg("client connected: %s:%d",inet_ntoa(peer.sin_addr),ntohs(peer.sin_port));
+            } else {
+                char buf[256];
+                ssize_t r = read(fd,buf,sizeof(buf));
+
+                if(r > 0) {
+                    /* 客户端发来的数据，网关不需要处理，直接丢弃 */
+                } else if(r == 0) {
+                    log_msg("client disconnected");
+                    for(int i = 0; i < MAX_CLIENTS; i++) {
+                        if(g_clients[i].fd == fd) {
+                            client_remove(epfd, &g_clients[i].fd);
+                            break;
+                        }
+                    }
                 } else {
-                    cfd = fd;
-                    log_msg("client connected: %s:%d",
-                    inet_ntoa(peer.sin_addr),ntohs(peer.sin_port));
+                    if(errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                        continue;
+
+                    log_msg("client read failed: %s", strerror(errno));
+                    for(int i = 0; i < MAX_CLIENTS; i++) {
+                        if(g_clients[i].fd == fd) {
+                            client_remove(epfd, &g_clients[i].fd);
+                            break;
+                        }
+                    }
+                }
+
+            }
+        }
+
+        char out[BUF_SIZE];
+        int len = format_snapshot(out, sizeof(out));
+        if(len > 0) {
+            for(int i = 0; i < MAX_CLIENTS; i++) {
+                if(g_clients[i].fd < 0) continue;
+
+                if (write_all(g_clients[i].fd, out, (size_t)len) < 0) {
+                log_msg("write to client failed: %s", strerror(errno));
+                client_remove(epfd, &g_clients[i].fd);
                 }
             }
         }
-
-        /* 2. 客户端断开检测（读掉客户端发来的数据，不处理） */
-        if(cfd >= 0 && FD_ISSET(cfd,&rfds)){
-            char tmp[256];
-            ssize_t r = read(cfd,tmp,sizeof(tmp));
-            if(r <= 0) {
-                log_msg("client disconnected");
-                close(cfd);
-                cfd = -1;
-            } 
-        }
-
-        /* 3. 定时把采集快照发给客户端 */
-        if(cfd >= 0){
-            char out[BUF_SIZE];
-            int len = format_snapshot(out, sizeof(out));
-            if(len > 0 && write_all(cfd, out, (size_t)len) < 0){
-                log_msg("write to client failed: %s", strerror(errno));
-                close(cfd);
-                cfd = -1;
-            }
-        }
+        
     }   
     
     log_msg("shutting down");
     pthread_join(poll_tid,NULL);
-    if(cfd >= 0)
-        close(cfd);
+
+    for(int i = 0; i < MAX_CLIENTS; i++) {
+        if(g_clients[i].fd >= 0)
+            close(g_clients[i].fd);
+    }
+    close(epfd);
     close(sfd);
     close(lfd);
 
