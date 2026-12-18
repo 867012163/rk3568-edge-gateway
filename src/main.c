@@ -1,10 +1,12 @@
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/select.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -15,7 +17,32 @@
 #include "modbus_master.h"
 
 #define BUF_SIZE 4096
+#define REG_MAX  16
+
 static volatile sig_atomic_t g_stop = 0;
+
+typedef struct {
+    uint8_t addr;
+    uint16_t start;
+    uint16_t count;
+} slave_cfg_t;
+
+static const slave_cfg_t g_slaves[] = {
+    {1,0,10},
+    {2,0,10},
+};
+
+#define SLAVE_COUNT (sizeof(g_slaves) / sizeof(g_slaves[0]))
+
+typedef struct {
+    uint8_t addr;
+    int count;
+    int valid;
+    uint16_t regs[REG_MAX];
+} slave_data_t;
+
+static slave_data_t g_data[SLAVE_COUNT];
+static pthread_mutex_t g_data_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static void on_signal(int sig)
 {
@@ -45,6 +72,51 @@ static int write_all(int fd, const char *buf, size_t len)
         off += (size_t)n;
     }
     return 0;
+}
+
+static int format_snapshot(char *buf, size_t size)
+{
+    size_t off = 0;
+
+    pthread_mutex_lock(&g_data_mtx);
+    for(size_t i = 0; i < SLAVE_COUNT; i++){
+        if(!g_data[i].valid) continue;
+        for(int j = 0; j < g_data[i].count; j++){
+            int w = snprintf(buf + off, size - off,"slave=%u reg=%u val=%u\n",
+                             (unsigned)g_data[i].addr,
+                             (unsigned)j,
+                             (unsigned)g_data[i].regs[j]);
+            if(w < 0 || (size_t)w >= size - off) break;
+            off += (size_t)w;
+        }    
+    }
+    pthread_mutex_unlock(&g_data_mtx);
+
+    return (int)off;
+}
+
+static void *poll_thread(void *arg)
+{
+    int sfd = *(int *)arg;
+    uint16_t regs[REG_MAX];
+
+    while(!g_stop){
+        for(size_t i = 0; i < SLAVE_COUNT && !g_stop; i++){
+            int n = modbus_master_read(sfd,g_slaves[i].addr,0x03,g_slaves[i].start,g_slaves[i].count,regs,REG_MAX);
+            pthread_mutex_lock(&g_data_mtx);
+            g_data[i].addr = g_slaves[i].addr;
+            g_data[i].valid = (n > 0);
+            g_data[i].count = (n > 0) ? n : 0;
+            if(n > 0)
+                memcpy(g_data[i].regs,regs,(size_t)n * sizeof(uint16_t));
+            pthread_mutex_unlock(&g_data_mtx);
+
+            if(n <= 0)
+                log_msg("slave %u poll failed: %d",(unsigned)g_slaves[i].addr,n);
+        }
+        sleep(1);
+    }
+    return NULL;
 }
 
 int main(int argc, char **argv)
@@ -91,6 +163,14 @@ int main(int argc, char **argv)
     }
     log_msg("listening on 0.0.0.0:%d",port);
 
+    pthread_t poll_tid;
+    if(pthread_create(&poll_tid,NULL,poll_thread,&sfd) != 0) {
+        log_msg("create poll thread failed");
+        close(sfd);
+        close(lfd);
+        return 1;
+    }
+
     int cfd = -1; /*当前客户端，-1 表示没有*/
     char buf[BUF_SIZE];
 
@@ -99,16 +179,16 @@ int main(int argc, char **argv)
 
         FD_ZERO(&rfds);
         FD_SET(lfd, &rfds);
-        FD_SET(sfd, &rfds);
 
-        int maxfd = lfd > sfd ? lfd : sfd;
+        int maxfd = lfd;
         if(cfd >= 0) {
             FD_SET(cfd, &rfds);
             if(cfd > maxfd)
                 maxfd = cfd;
         }
 
-        int n = select(maxfd + 1, &rfds, NULL,NULL,NULL);
+        struct timeval tv = {0,500000}; /* 0.5秒 */
+        int n = select(maxfd + 1, &rfds, NULL,NULL,&tv);
         if(n < 0) {
             if(errno == EINTR)
                 continue;
@@ -135,41 +215,23 @@ int main(int argc, char **argv)
             }
         }
 
-        /* 2. 串口 -> TCP */
-        if(FD_ISSET(sfd, &rfds)){
-            ssize_t r = read(sfd,buf,sizeof(buf));
-
-            if(r > 0){
-                if(cfd >= 0 && write_all(cfd, buf, (size_t)r) < 0){
-                    log_msg("write to client failed: %s",strerror(errno));
-                    close(cfd);
-                    cfd = -1;
-                }
-            } else if(r == 0) {
-                log_msg("serial hangup");
-            } else if(errno != EINTR) {
-                log_msg("read serial failed: %s",strerror(errno));
-            }
-            
-        }
-
-        /* 3. TCP -> 串口 */
+        /* 2. 客户端断开检测（读掉客户端发来的数据，不处理） */
         if(cfd >= 0 && FD_ISSET(cfd,&rfds)){
-            ssize_t r = read(cfd,buf,sizeof(buf));
-
-            if(r > 0){
-                if(write_all(sfd,buf,(size_t)r) < 0)
-                {
-                    log_msg("write to serial failed: %s", strerror(errno));
-                    close(cfd);
-                    cfd = -1;
-                }
-            } else if(r == 0) {
+            char tmp[256];
+            ssize_t r = read(cfd,tmp,sizeof(tmp));
+            if(r <= 0) {
                 log_msg("client disconnected");
                 close(cfd);
                 cfd = -1;
-            } else if(errno != EINTR) {
-                log_msg("read client failed: %s",strerror(errno));
+            } 
+        }
+
+        /* 3. 定时把采集快照发给客户端 */
+        if(cfd >= 0){
+            char out[BUF_SIZE];
+            int len = format_snapshot(out, sizeof(out));
+            if(len > 0 && write_all(cfd, out, (size_t)len) < 0){
+                log_msg("write to client failed: %s", strerror(errno));
                 close(cfd);
                 cfd = -1;
             }
@@ -177,6 +239,7 @@ int main(int argc, char **argv)
     }   
     
     log_msg("shutting down");
+    pthread_join(poll_tid,NULL);
     if(cfd >= 0)
         close(cfd);
     close(sfd);

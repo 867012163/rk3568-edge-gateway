@@ -5,3 +5,4 @@ gateway_arm
 build/
 *.log
 .cache/
+modbus_poll
