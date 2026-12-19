@@ -17,6 +17,7 @@
 #include "net.h"
 #include "serial.h"
 #include "modbus_master.h"
+#include "config.h"
 
 #define BUF_SIZE 4096
 #define REG_MAX  16
@@ -29,22 +30,6 @@ struct client {
     size_t out_off;   // 已经发出去的长度（读位置）
 };
 
-static struct client g_clients[MAX_CLIENTS];
-static volatile sig_atomic_t g_stop = 0;
-
-typedef struct {
-    uint8_t addr;
-    uint16_t start;
-    uint16_t count;
-} slave_cfg_t;
-
-static const slave_cfg_t g_slaves[] = {
-    {1,0,10},
-    {2,0,10},
-};
-
-#define SLAVE_COUNT (sizeof(g_slaves) / sizeof(g_slaves[0]))
-
 typedef struct {
     uint8_t addr;
     int count;
@@ -52,7 +37,14 @@ typedef struct {
     uint16_t regs[REG_MAX];
 } slave_data_t;
 
-static slave_data_t g_data[SLAVE_COUNT];
+
+static struct client g_clients[MAX_CLIENTS];
+static volatile sig_atomic_t g_stop = 0;
+
+static gateway_cfg_t g_cfg;
+static slave_data_t g_data[MAX_SLAVES];
+
+
 static pthread_mutex_t g_data_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static void on_signal(int sig)
@@ -67,6 +59,7 @@ static void usage(const char *prog)
     fprintf(stderr, "usage:%s [-s serial_dev] [-p port]\n",prog);
     fprintf(stderr, "  -s  serial device (default /dev/ttyUSB0)\n");
     fprintf(stderr, "  -p  tcp listen port (default 8888)\n");
+    fprintf(stderr, "  -c  config file\n");
 }
 
 static int format_snapshot(char *buf, size_t size)
@@ -74,7 +67,7 @@ static int format_snapshot(char *buf, size_t size)
     size_t off = 0;
 
     pthread_mutex_lock(&g_data_mtx);
-    for(size_t i = 0; i < SLAVE_COUNT; i++){
+    for(size_t i = 0; i < (size_t)g_cfg.slave_count; i++){
         if(!g_data[i].valid) continue;
         for(int j = 0; j < g_data[i].count; j++){
             int w = snprintf(buf + off, size - off,"slave=%u reg=%u val=%u\n",
@@ -164,10 +157,11 @@ static void *poll_thread(void *arg)
     uint16_t regs[REG_MAX];
 
     while(!g_stop){
-        for(size_t i = 0; i < SLAVE_COUNT && !g_stop; i++){
-            int n = modbus_master_read(sfd,g_slaves[i].addr,0x03,g_slaves[i].start,g_slaves[i].count,regs,REG_MAX);
+        for(size_t i = 0; i < (size_t)g_cfg.slave_count && !g_stop; i++){
+            slave_cfg_t *s = &g_cfg.slaves[i];
+            int n = modbus_master_read(sfd,s->addr,0x03,s->start,s->count,regs,REG_MAX);
             pthread_mutex_lock(&g_data_mtx);
-            g_data[i].addr = g_slaves[i].addr;
+            g_data[i].addr = s->addr;
             g_data[i].valid = (n > 0);
             g_data[i].count = (n > 0) ? n : 0;
             if(n > 0)
@@ -175,56 +169,71 @@ static void *poll_thread(void *arg)
             pthread_mutex_unlock(&g_data_mtx);
 
             if(n <= 0)
-                log_msg("slave %u poll failed: %d",(unsigned)g_slaves[i].addr,n);
+                log_msg("slave %u poll failed: %d",(unsigned)s->addr,n);
         }
-        sleep(1);
+        
+        usleep((useconds_t)g_cfg.poll_interval_ms * 1000);
     }
     return NULL;
 }
 
 int main(int argc, char **argv)
 {
-    const char *dev = "/dev/ttyUSB0";
-    int port = 8888;
+    int port_override = -1;
+    const char *dev_arg = NULL;
+    const char *cfg_path = NULL;
     int opt;
-    
-    while((opt = getopt(argc,argv,"s:p:h")) != -1) {
-        switch(opt) {
-            case 's':
-                dev = optarg;
-                break;
-            case 'p':
-                port = atoi(optarg);
-                break;
-            case 'h':
-                usage(argv[0]);
-                return 0;
-            default:
-                usage(argv[0]);
-                return 1;
-        }
 
+    while ((opt = getopt(argc, argv, "s:p:c:h")) != -1) {
+        switch (opt) {
+        case 's':
+            dev_arg = optarg;
+            break;
+        case 'p':
+            port_override = atoi(optarg);
+            break;
+        case 'c':
+            cfg_path = optarg;
+            break;
+        case 'h':
+            usage(argv[0]);
+            return 0;
+        default:
+            usage(argv[0]);
+            return 1;
+        }
     }
+
+    config_defaults(&g_cfg);
+    if (cfg_path && config_load(cfg_path, &g_cfg) < 0) {
+        log_msg("load config %s failed: %s", cfg_path, strerror(errno));
+        return 1;
+    }
+
+    if (dev_arg)
+        snprintf(g_cfg.serial_dev, sizeof(g_cfg.serial_dev), "%s", dev_arg);
+    if (port_override >= 0)
+        g_cfg.tcp_port = port_override;
 
     signal(SIGINT, on_signal);
     signal(SIGTERM,on_signal);
     /* 对端已关闭时 write 返回 EPIPE，而不是直接杀死进程 */
     signal(SIGPIPE,SIG_IGN);
     
-    int sfd = serial_open(dev, B115200);
+    int sfd = serial_open(g_cfg.serial_dev, B115200);
     if(sfd < 0) {
-        log_msg("open serial %s failed: %s", dev, strerror(errno));
+        log_msg("open serial %s failed: %s", g_cfg.serial_dev, strerror(errno));
         return 1;
     }
-    log_msg("serial %s opened",dev);
+    log_msg("serial %s opened",g_cfg.serial_dev);
 
-    int lfd = tcp_listen(port);
+    int lfd = tcp_listen(g_cfg.tcp_port);
     if(lfd < 0) {
-        log_msg("listen on port %d failed: %s", port, strerror(errno));
+        log_msg("listen on port %d failed: %s", g_cfg.tcp_port, strerror(errno));
         close(sfd);
         return 1;
     }
-    log_msg("listening on 0.0.0.0:%d",port);
+    log_msg("listening on 0.0.0.0:%d",g_cfg.tcp_port);
 
     pthread_t poll_tid;
     if(pthread_create(&poll_tid,NULL,poll_thread,&sfd) != 0) {
@@ -308,6 +317,8 @@ int main(int argc, char **argv)
                 }
 
                 g_clients[slot].fd = c;
+                g_clients[slot].out_len = 0;
+                g_clients[slot].out_off = 0;
 
                 struct epoll_event cev;
                 memset(&cev, 0, sizeof(cev));
