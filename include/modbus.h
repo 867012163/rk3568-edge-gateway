@@ -10,6 +10,8 @@ typedef enum {
     MB_ERR_FUNC = -3,
     MB_ERR_CRC = -4,
     MB_ERR_EXCEPTION = -5,
+    MB_ERR_TIMEOUT = -6,
+    MB_ERR_IO = -7,
 } mb_status;
 
 uint16_t modbus_crc16(const uint8_t *data, uint16_t len);

@@ -21,16 +21,16 @@ static int read_exact(int fd, uint8_t *buf, int len, int timeout_ms)
         int n = select(fd + 1,&rfds,NULL,NULL,&tv);
         if(n < 0){
             if(errno == EINTR) continue;
-            return -1;
+            return MB_ERR_IO;
         }
-        if(n == 0) return -1; //超时
+        if(n == 0) return MB_ERR_TIMEOUT; //超时
 
         ssize_t r = read(fd,buf+got,(size_t)(len - got));
         if(r < 0){
             if(errno == EINTR) continue;
-            return -1;
+            return MB_ERR_IO;
         }
-        if(r == 0) return -1;
+        if(r == 0) return MB_ERR_IO;
         got += (int)r;
     }  
     return 0;
@@ -45,7 +45,7 @@ static int write_all(int fd, const char *buf, size_t len)
         if(n < 0) {
             if(errno == EINTR) //系统调用被信号打断了
                 continue;
-            return -1;
+            return MB_ERR_IO;
         }
         off += (size_t)n;
     }
@@ -65,11 +65,12 @@ int modbus_master_read(int fd, uint8_t addr, uint8_t func,
     
     for(int attempt = 0; attempt < MB_RETRY; attempt++){
         if(write_all(fd,(const char *)req,(size_t)req_len))
-            return -1;
+            return MB_ERR_IO;
 
         uint8_t resp[300];
-        if(read_exact(fd,resp,3,MB_TIMEOUT_MS) < 0)
-            continue;
+        int rc = read_exact(fd, resp, 3, MB_TIMEOUT_MS);
+        if (rc == MB_ERR_IO) return MB_ERR_IO;
+        if (rc != 0) continue;           /* 超时，重试 */
 
         int rest;
         if(resp[1] & 0x80) {
@@ -80,13 +81,13 @@ int modbus_master_read(int fd, uint8_t addr, uint8_t func,
             continue;
         }
 
-        if(3 + rest > (int)sizeof(resp)) continue;
-        if(read_exact(fd,resp + 3,rest,MB_TIMEOUT_MS) < 0)
-            continue;
+        rc = read_exact(fd, resp + 3, rest, MB_TIMEOUT_MS);
+        if (rc == MB_ERR_IO) return MB_ERR_IO;
+        if (rc != 0) continue;
 
         int n = modbus_parse_read(resp, 3 + rest, addr, func, regs, max_regs);
         if(n < 0) continue;
         return n;
     }
-    return MB_ERR_LEN;
+    return MB_ERR_TIMEOUT;
 }

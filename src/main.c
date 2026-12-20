@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 
 #include "log.h"
+#include "modbus.h"
 #include "net.h"
 #include "serial.h"
 #include "modbus_master.h"
@@ -153,13 +154,32 @@ static void client_flush(int epfd, struct client *c)
 
 static void *poll_thread(void *arg)
 {
-    int sfd = *(int *)arg;
+    (void)arg;
+    int sfd = -1;
     uint16_t regs[REG_MAX];
 
     while(!g_stop){
+        if(sfd < 0) {
+            sfd = serial_open(g_cfg.serial_dev, B115200);
+            if(sfd < 0) {
+                log_msg("open serial %s failed: %s",g_cfg.serial_dev,strerror(errno));
+                sleep(1);
+                continue;
+            }
+            log_msg("serial %s opened", g_cfg.serial_dev);
+        }
+
         for(size_t i = 0; i < (size_t)g_cfg.slave_count && !g_stop; i++){
             slave_cfg_t *s = &g_cfg.slaves[i];
             int n = modbus_master_read(sfd,s->addr,0x03,s->start,s->count,regs,REG_MAX);
+
+            if(n == MB_ERR_IO) {
+                log_msg("serial IO error, reopen");
+                close(sfd);
+                sfd = -1;
+                break;
+            }
+
             pthread_mutex_lock(&g_data_mtx);
             g_data[i].addr = s->addr;
             g_data[i].valid = (n > 0);
@@ -172,8 +192,12 @@ static void *poll_thread(void *arg)
                 log_msg("slave %u poll failed: %d",(unsigned)s->addr,n);
         }
         
-        usleep((useconds_t)g_cfg.poll_interval_ms * 1000);
+        if(sfd >= 0)
+            usleep((useconds_t)g_cfg.poll_interval_ms * 1000);
     }
+
+    if(sfd >= 0)
+        close(sfd);
     return NULL;
 }
 
@@ -220,25 +244,18 @@ int main(int argc, char **argv)
     /* 对端已关闭时 write 返回 EPIPE，而不是直接杀死进程 */
     signal(SIGPIPE,SIG_IGN);
     
-    int sfd = serial_open(g_cfg.serial_dev, B115200);
-    if(sfd < 0) {
-        log_msg("open serial %s failed: %s", g_cfg.serial_dev, strerror(errno));
-        return 1;
-    }
-    log_msg("serial %s opened",g_cfg.serial_dev);
+
 
     int lfd = tcp_listen(g_cfg.tcp_port);
     if(lfd < 0) {
         log_msg("listen on port %d failed: %s", g_cfg.tcp_port, strerror(errno));
-        close(sfd);
         return 1;
     }
     log_msg("listening on 0.0.0.0:%d",g_cfg.tcp_port);
 
     pthread_t poll_tid;
-    if(pthread_create(&poll_tid,NULL,poll_thread,&sfd) != 0) {
+    if(pthread_create(&poll_tid,NULL,poll_thread,NULL) != 0) {
         log_msg("create poll thread failed");
-        close(sfd);
         close(lfd);
         return 1;
     }
@@ -251,7 +268,6 @@ int main(int argc, char **argv)
     int epfd = epoll_create1(0);
     if(epfd < 0) {
         log_msg("epoll_create1 failed: %s",strerror(errno));
-        close(sfd);
         close(lfd);
         return 1;
     }
@@ -262,7 +278,6 @@ int main(int argc, char **argv)
     if(epoll_ctl(epfd, EPOLL_CTL_ADD, lfd, &ev) < 0) {
         log_msg("epoll_ctl add lfd failed: %s",strerror(errno));
         close(epfd);
-        close(sfd);
         close(lfd);
         return 1;
     }
@@ -389,7 +404,6 @@ int main(int argc, char **argv)
             close(g_clients[i].fd);
     }
     close(epfd);
-    close(sfd);
     close(lfd);
 
     return 0;
